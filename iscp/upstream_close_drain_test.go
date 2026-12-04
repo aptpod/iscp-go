@@ -17,12 +17,12 @@ import (
 )
 
 // TestUpstream_AckTimeout_PendingChunkResentOnResume_LateAckedChunkNotDuplicated は、
-// Ack タイムアウトで sendChunkAndWaitAck の待ち手が離脱した chunk が sentBuf から
+// Ack タイムアウトで waitAck の待ち手が離脱した chunk が sentBuf から
 // 消えず、resume 時に再送対象になることを検証する（データ欠損の回帰防止）。
 // あわせて、待ち手離脱後に届いた遅延 Ack はきちんと反映され、その chunk が
 // resume 時に重複再送されないことも検証する。
 //
-// 発火条件: sendChunkAndWaitAck が AckTimeout で timeoutCh から nil を受け取ると、
+// 発火条件: waitAck が AckTimeout で timeoutCh から nil を受け取ると、
 // 修正前は無条件で u.removeSent(...) を呼んでいた。Ack が実際には届いていない
 // chunk（seq=1）まで sentBuf から消えるため、resume 時に再送されずデータが失われる。
 //

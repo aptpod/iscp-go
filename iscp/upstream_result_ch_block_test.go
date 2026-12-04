@@ -36,12 +36,12 @@ func (w *writeFailTransport) Write(b []byte) error {
 }
 
 // TestUpstream_LateAckAfterSendErrorDoesNotBlockMutex は、送信エラーで
-// sendChunkAndWaitAck が resultCh の受信を放棄した後に当該 sequence number の
+// sendLoop が resultCh の Ack を待たずに次へ進んだ後に当該 sequence number の
 // Ack が届いても、processResult が u.mu を保持したままブロックしないことを
 // 検証する（既定構成で踏める本命経路）。
 //
-// 発火条件: sendChunkAndWaitAck は SendUpstreamChunk のエラーで
-// upstreamChunkResultChs のエントリを残したまま return する。resultCh が
+// 発火条件: sendLoop は SendUpstreamChunk のエラーで
+// upstreamChunkResultChs のエントリを残したまま、Ack を待たずに次へ進む。resultCh が
 // バッファなしだと、その seq の Ack が後から届いたとき processResult が
 // u.mu（writer）を保持したまま ch <- result で止まり、flush / WriteDataPoints /
 // Close / readAckLoop（以降の Ack 処理すべて）が連鎖して止まる。
@@ -131,8 +131,8 @@ func TestUpstream_LateAckAfterSendErrorDoesNotBlockMutex(t *testing.T) {
 	dataID := &message.DataID{Name: "name", Type: "type"}
 	dp := &message.DataPoint{ElapsedTime: time.Second, Payload: []byte{1, 2, 3, 4}}
 
-	// 1 つ目の chunk: Write を注入エラーで失敗させる。sendChunkAndWaitAck は
-	// resultCh を受信せずに return し、upstreamChunkResultChs[1] が残る。
+	// 1 つ目の chunk: Write を注入エラーで失敗させる。sendLoop は
+	// resultCh の Ack を待たずに次へ進み、upstreamChunkResultChs[1] が残る。
 	wft.armed.Store(true)
 	require.NoError(t, up.WriteDataPoints(ctx, dataID, dp))
 	require.NoError(t, up.Flush(ctx))
@@ -172,7 +172,7 @@ func TestUpstream_LateAckAfterSendErrorDoesNotBlockMutex(t *testing.T) {
 }
 
 // TestUpstream_LateAckAfterAckTimeoutDoesNotBlockMutex は、Ack タイムアウト
-// （WithUpstreamAckTimeout、opt-in）で sendChunkAndWaitAck が resultCh の受信を
+// （WithUpstreamAckTimeout、opt-in）で waitAck が resultCh の受信を
 // 放棄した後に当該 sequence number の Ack が遅れて届いても、processResult が
 // u.mu を保持したままブロックしないことを検証する。
 //

@@ -1,5 +1,11 @@
 # CHANGELOG.md
 
+## v1.2.2
+
+- Fix upstream chunks reaching the server out of sequence order. Each chunk was written from its own goroutine, so a chunk flushed right after another (for example, an explicit `Flush` or `Close` just after an automatic flush) could overtake it on the wire. A receiver that does not wait for a missing sequence number could then drop the late chunk. Chunks are now written in sequence order by a single sender goroutine for each connection of an upstream.
+- Fix Reliable QoS resending unacknowledged chunks in random order after a reconnect, one at a time, while newly flushed chunks were written alongside them. They are now resent in sequence order before any new chunk.
+- **Behavior change**: `Upstream.Close` now waits for chunks flushed before it to be written before it sends the close request, so the close request no longer overtakes them. It waits as long as chunks keep being written, so `Close` can take longer than `closeTimeout` while a backlog is being written. It stops waiting once no chunk has been written for `closeTimeout`, but not before `closeTimeout` has passed since `Close` was called.
+
 ## v1.2.1
 
 - Fix a permanent transport leak when `Close` races with the initial dial in the reconnect transport. The dialed transport was assigned after `Close` had already finished, leaving nobody to close it.

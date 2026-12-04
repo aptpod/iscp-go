@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,10 @@ type Upstream struct {
 	idAlias  uint32
 	wireConn *wire.ClientConn
 
+	// sendQ は flush が払い出した UpstreamChunk を払い出した順に送るキュー。
+	// run() の呼び出しごとに作り直す（chunkSendQueue 参照）。u.mu で守る。
+	sendQ *chunkSendQueue
+
 	sentMu      sync.Mutex
 	sentBuf     map[uint32]DataPointGroups // seqNum → 送信済みDataPointGroups
 	keepPayload bool                       // true: Reliable (payload保存), false: Unreliable/Partial (payload除去)
@@ -163,12 +168,37 @@ func (u *Upstream) Close(ctx context.Context, opts ...UpstreamCloseOption) error
 	if beforeStatus == streamStatusDraining {
 		return errors.New("already draining")
 	}
+	deadline := time.Now().Add(u.closeTimeout)
 	if beforeStatus != streamStatusResuming {
 		if err := u.waitToSendAllDataPointsAndReceiveAllAck(ctx); err != nil {
 			u.logger.Warnf(ctx, "Failed to waitSentAllDataPointsAndReceivedAllAck: %+v", err)
 		}
 	}
+	// FinalSequenceNumber までの chunk を、UpstreamCloseRequest より先に
+	// wire に乗せる。Ack 待ちが先に打ち切られた時に、CloseRequest が未送信の
+	// chunk を追い越さないよう、sendLoop の書き終わりを待つ。書き込みが進んで
+	// いる間は待ち、止まったら諦める（chunkSendQueue.waitSent）。resume 中は
+	// 古い接続のキューしか無く、待っても CloseRequest との順序には効かない
+	// ので待たない。
+	if beforeStatus != streamStatusResuming {
+		if err := u.waitChunksWritten(ctx, deadline); err != nil {
+			u.logger.Warnf(ctx, "Failed to wait for queued upstream chunks to be written: %+v", err)
+		}
+	}
 	return u.closeWithError(ctx, nil, opts...)
+}
+
+// waitChunksWritten は、flush 済みの chunk を sendLoop が書き終えるまで待つ。
+// deadline を過ぎ、かつ最後に chunk を書き終えてから closeTimeout の間
+// 書き込みが進まなければ諦める（chunkSendQueue.waitSent）。
+func (u *Upstream) waitChunksWritten(ctx context.Context, deadline time.Time) error {
+	u.mu.RLock()
+	sendQ := u.sendQ
+	u.mu.RUnlock()
+	if sendQ == nil {
+		return nil
+	}
+	return sendQ.waitSent(ctx, deadline, u.closeTimeout)
 }
 
 func (u *Upstream) closeWithError(ctx context.Context, causeError error, opts ...UpstreamCloseOption) error {
@@ -203,7 +233,7 @@ func (u *Upstream) closeWithError(ctx context.Context, causeError error, opts ..
 	// fatal error: concurrent map iteration and map write で即死しうる
 	// （Close / resume 失敗の経路はロック無しでここへ来ていた）。wireConn
 	// も resume が u.mu の下で差し替えるためここで取得する
-	// （sendChunkAndWaitAck と同型）。送信をロックの外に出しているのは、
+	// （run が sendLoop の書き先を読むのと同型）。送信をロックの外に出しているのは、
 	// u.mu を保持したままネットワーク往復すると受信経路
 	// （processDataIDAliases / processResult 等）が芋づるで停止するため。
 	u.mu.RLock()
@@ -369,7 +399,23 @@ func (u *Upstream) run(isResume bool) error {
 		<-ctx.Done()
 		return nil
 	})
+	sendQ := newChunkSendQueue()
+	u.mu.Lock()
+	u.sendQ = sendQ
+	wireConn := u.wireConn
+	u.mu.Unlock()
+	go u.sendLoop(sendQ, wireConn)
+	if isResume && u.Config.QoS == message.QoSReliable {
+		// flushLoop を始める前に積むので、再送は新しい chunk より先に、
+		// sequence number の順で wire に乗る。
+		u.queueResend(ctx, sendQ)
+	} else if isResume {
+		u.clearSent()
+	}
 	eg.Go(func() error {
+		// flushLoop は ctx の終了時に最後の flush をしてから返る。その chunk まで
+		// 積み終えてから close し、sendLoop に送り切らせる。
+		defer sendQ.close()
 		u.flushLoop(ctx)
 		return nil
 	})
@@ -396,39 +442,6 @@ func (u *Upstream) run(isResume bool) error {
 		u.readAliasLoop(ctx)
 		return nil
 	})
-	if isResume && u.Config.QoS == message.QoSReliable {
-		eg.Go(func() error {
-			m := u.listSent()
-			for seqNum, dpgs := range m {
-				u.mu.Lock()
-				dpg, ids := dpgs.toUpstreamDataPointGroups(u.revDataIDAliases)
-				u.mu.Unlock()
-				chunk := &message.UpstreamChunk{
-					StreamIDAlias: u.idAlias,
-					DataIDs:       ids,
-					StreamChunk: &message.StreamChunk{
-						SequenceNumber:  seqNum,
-						DataPointGroups: dpg,
-					},
-				}
-				// cap 1 は必須（バッファなしに戻さないこと）。根拠は processResult のコメント参照。
-				resultCh := make(chan *message.UpstreamChunkResult, 1)
-				u.mu.Lock()
-				u.upstreamChunkResultChs[chunk.StreamChunk.SequenceNumber] = resultCh
-				u.mu.Unlock()
-				if err := u.sendChunkAndWaitAck(ctx, chunk, resultCh); err != nil {
-					u.logger.Warnf(u.ctx, "%+v", err)
-					u.mu.Lock()
-					delete(u.upstreamChunkResultChs, chunk.StreamChunk.SequenceNumber)
-					u.mu.Unlock()
-				}
-				u.logger.Debugf(u.ctx, "Resent data point groups[seqNum=%v, count=%v].", seqNum, len(dpg))
-			}
-			return nil
-		})
-	} else if isResume {
-		u.clearSent()
-	}
 	eg.Go(func() error {
 		u.connState.cond.L.Lock()
 		for !u.connState.IsWithoutLock(connStatusReconnecting) {
@@ -586,21 +599,60 @@ func (u *Upstream) flush(ctx context.Context) error {
 	// cap 1 は必須（バッファなしに戻さないこと）。根拠は processResult のコメント参照。
 	resultCh := make(chan *message.UpstreamChunkResult, 1)
 	u.upstreamChunkResultChs[msgChunk.StreamChunk.SequenceNumber] = resultCh
+	// u.mu の中で積むので、キューの順序は sequence number の順になる。
+	// flush は flushLoop からだけ呼ばれ、キューは flushLoop が返った後に
+	// close するので、push は断られない。
+	u.sendQ.push(pendingChunk{
+		ctx:      ctx,
+		msg:      msgChunk,
+		resultCh: resultCh,
+	})
 	u.mu.Unlock()
-
-	go u.sendChunkAndWaitAck(ctx, msgChunk, resultCh)
 	return nil
 }
 
-func (u *Upstream) sendChunkAndWaitAck(ctx context.Context, msgChunk *message.UpstreamChunk, resultCh chan *message.UpstreamChunkResult) error {
-	u.mu.RLock()
-	wireConn := u.wireConn
-	u.mu.RUnlock()
-	err := wireConn.SendUpstreamChunk(u.ctx, msgChunk)
-	if err != nil {
+// sendChunkOn は msgChunk を wireConn へ書く。
+func (u *Upstream) sendChunkOn(wireConn *wire.ClientConn, msgChunk *message.UpstreamChunk) error {
+	if err := wireConn.SendUpstreamChunk(u.ctx, msgChunk); err != nil {
 		return fmt.Errorf("failed to send upstream chunk[seq:%v]: %w", msgChunk.StreamChunk.SequenceNumber, err)
 	}
+	return nil
+}
 
+// queueResend は、Ack を受け取っていない送信済みの chunk を sequence number の
+// 昇順で sendQ に積む（Reliable の resume 用）。
+func (u *Upstream) queueResend(ctx context.Context, sendQ *chunkSendQueue) {
+	m := u.listSent()
+	for _, seqNum := range slices.Sorted(maps.Keys(m)) {
+		u.queueResendChunk(ctx, sendQ, seqNum, m[seqNum])
+	}
+}
+
+func (u *Upstream) queueResendChunk(ctx context.Context, sendQ *chunkSendQueue, seqNum uint32, dpgs DataPointGroups) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	dpg, ids := dpgs.toUpstreamDataPointGroups(u.revDataIDAliases)
+	chunk := &message.UpstreamChunk{
+		StreamIDAlias: u.idAlias,
+		DataIDs:       ids,
+		StreamChunk: &message.StreamChunk{
+			SequenceNumber:  seqNum,
+			DataPointGroups: dpg,
+		},
+	}
+	// cap 1 は必須（バッファなしに戻さないこと）。根拠は processResult のコメント参照。
+	resultCh := make(chan *message.UpstreamChunkResult, 1)
+	u.upstreamChunkResultChs[seqNum] = resultCh
+	sendQ.push(pendingChunk{
+		ctx:      ctx,
+		msg:      chunk,
+		resultCh: resultCh,
+	})
+	u.logger.Debugf(u.ctx, "Resending data point groups[seqNum=%v, count=%v].", seqNum, len(dpg))
+}
+
+// waitAck は送った msgChunk の Ack（または Ack のタイムアウト）を待つ。
+func (u *Upstream) waitAck(ctx context.Context, msgChunk *message.UpstreamChunk, resultCh chan *message.UpstreamChunkResult) error {
 	timeoutCh := u.withAckTimeoutCh(ctx, resultCh)
 
 	result, ok := <-timeoutCh
@@ -781,12 +833,11 @@ func (u *Upstream) processDataIDAliases(aliases map[uint32]*message.DataID) {
 }
 
 func (u *Upstream) processResult(ctx context.Context, result *message.UpstreamChunkResult) error {
-	// Ack が届いた時点で未 ack 集合から外す。待ち手（sendChunkAndWaitAck）が
+	// Ack が届いた時点で未 ack 集合から外す。待ち手（waitAck）が
 	// ack タイムアウトや送信エラーで既に離脱していても、Ack が届いた以上
 	// sentBuf からは消えなければならない。
-	// 下の !ok 早期 return より前に置くこと。配送済み seq の 2 通目の Ack と、
-	// run() の再送ループが送信失敗でエントリを消した chunk の Ack は !ok に
-	// 落ちるが、いずれも sentBuf からは外す必要がある。
+	// 下の !ok 早期 return より前に置くこと。配送済み seq の 2 通目の Ack は
+	// !ok に落ちるが、sentBuf からは外す必要がある。
 	u.removeSent(result.SequenceNumber)
 
 	// drain の wakeup。u.mu.Lock() より前に defer 登録することで、defer の
@@ -808,7 +859,7 @@ func (u *Upstream) processResult(ctx context.Context, result *message.UpstreamCh
 	// 最大 1 回（送信後に delete し、同一 seq の 2 回目以降の Ack は上の !ok で
 	// 無視される）だからである。
 	//
-	// バッファなしに戻してはいけない: sendChunkAndWaitAck は送信エラー /
+	// バッファなしに戻してはいけない: 送信側（sendLoop と waitAck）は送信エラー /
 	// ack タイムアウト / u.ctx キャンセルの各経路で、
 	// upstreamChunkResultChs のエントリを残したまま Ack を待たずに return する。
 	// その後に当該 seq の Ack が届くと、読み手のいないチャネルへの送信が
