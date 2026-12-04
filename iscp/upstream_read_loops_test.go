@@ -61,9 +61,9 @@ func mockResumeAndCloseForReadLoopsTest(t *testing.T, d *dialer) {
 // 起動）だと、run() はこれらの終了を待たずに返り、conn.go の再接続ループは
 // すぐ次の resume() を呼ぶ。生き残った readResultLoop の defer
 // （upstreamChunkResultChs の全 close + map 再作成）が、resume 後（Reliable
-// の再送ループが登録した）live なエントリを close してしまうと、以降その
+// の再送（queueResend）が登録した）live なエントリを close してしまうと、以降その
 // seq の Ack が届いても upstreamChunkResultChs にエントリが見つからず、
-// 対応する sendChunkAndWaitAck の待ち手に Ack が届かない（QoS Reliable の
+// 対応する waitAck の待ち手に Ack が届かない（QoS Reliable の
 // 再送と Ack 処理の整合性が壊れる）。run() が読み取りループの終了まで
 // 返らなければ、世代を跨いで defer が走る窓は構造的に存在しない。
 //
